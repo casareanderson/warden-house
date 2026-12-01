@@ -1,0 +1,67 @@
+"""Read-only stdio tools for Hermes and other MCP clients."""
+import json
+import sqlite3
+import sys
+
+TOOLS = (
+    {"name": "house_inventory", "description": "Read Warden House rooms, network evidence, source status and observation times."},
+    {"name": "router_additions", "description": "Read DHCP clients first observed after the initial router baseline, newest first."},
+)
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def read_latest(directory):
+    uri = (directory / "history.sqlite3").resolve().as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        row = db.execute("SELECT payload FROM latest WHERE id=1").fetchone()
+        if row is None:
+            raise ValueError("Empty snapshot")
+        return json.loads(row[0])
+    finally:
+        db.close()
+
+
+def handle(message, directory):
+    if not isinstance(message, dict) or "id" not in message:
+        return None
+    reply = {"jsonrpc": "2.0", "id": message["id"]}
+    method = message.get("method")
+    params = message.get("params", {})
+    if not isinstance(params, dict):
+        return dict(reply, error={"code": -32602, "message": "Invalid parameters"})
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
+                  "capabilities": {"tools": {}}, "serverInfo": {"name":"warden-house", "version":"1.0"}}
+    elif method == "ping":
+        result = {}
+    elif method == "tools/list":
+        result = {"tools": [dict(tool, inputSchema={"type":"object", "properties":{}, "additionalProperties":False})
+                            for tool in TOOLS]}
+    elif method == "tools/call":
+        name = params.get("name")
+        if not isinstance(name, str) or name not in {tool["name"] for tool in TOOLS} or params.get("arguments", {}) != {}:
+            return dict(reply, error={"code": -32602, "message": "Unknown tool or invalid arguments"})
+        try:
+            data = read_latest(directory)
+            if name == "router_additions":
+                records = [r for r in data["connections"] if r["source"] == "DHCP" and r["baseline"] is False]
+                data = {"observed_at": data["observed_at"], "dhcp": data["sources"]["DHCP"],
+                        "additions": sorted(records, key=lambda r:r["first_seen"], reverse=True)}
+            result = {"content": [{"type":"text", "text":json.dumps(data)}]}
+        except (sqlite3.Error, ValueError):
+            result = {"isError":True, "content":[{"type":"text", "text":"No readable snapshot. Run Warden House with this state directory."}]}
+    else:
+        return dict(reply, error={"code":-32601, "message":"Unknown method"})
+    return dict(reply, result=result)
+
+
+def serve_stdio(directory):
+    for line in sys.stdin:
+        try:
+            response = handle(json.loads(line), directory)
+        except ValueError:
+            response = {"jsonrpc":"2.0", "id":None, "error":{"code":-32700, "message":"Invalid JSON"}}
+        if response is not None:
+            print(json.dumps(response), flush=True)

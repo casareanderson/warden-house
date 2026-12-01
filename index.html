@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-source="example">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Warden House · Lab Run</title>
+  <link rel="icon" href="warden.svg"><link rel="stylesheet" href="house.css">
+</head>
+<body>
+<header><div class="bar"><img src="warden.svg" width="34" height="34" alt=""><strong>warden</strong><span class="divider"></span><span>House</span><span class="tag" id="source">Example inventory</span></div>
+<nav aria-label="Workspace"><button id="hall-tab" aria-current="page">Machine hall</button><button id="connections-tab">Connections</button></nav></header>
+<main>
+<section id="hall"><div class="title"><h1>Machine hall</h1><span id="room-count"></span></div>
+<div class="workspace"><div class="panel play"><div class="panel-head"><h2>Lab Run</h2><span id="location">Machine hall</span></div>
+<div id="game" aria-label="Side-scrolling homelab game"></div>
+<div class="controls"><button data-control="left" aria-label="Move left">◀ Left</button><button data-control="right" aria-label="Move right">Right ▶</button><button data-control="jump">Jump ▲</button></div>
+<p class="controls-note"><kbd>A</kbd> <kbd>D</kbd> or arrows to move · <kbd>Space</kbd> to jump. Land on a door ledge to enter.</p></div>
+<aside class="panel"><h2>Room inspector</h2><div id="details" aria-live="polite"><h1>Explore your machines</h1><p>Choose a room or walk to a doorway. Inside, bump a cartridge to inspect its record.</p></div></aside></div>
+<section class="panel directory"><h2>Machine directory</h2><div id="stations"></div></section></section>
+<section id="connections" hidden><div class="title"><h1>Connections</h1><span id="observed"></span></div>
+<div class="panel sources"><h2>Evidence sources</h2><div id="sources"></div><p id="agent"></p></div>
+<section class="panel"><div class="panel-head"><h2>Device relationships</h2><label>Scope <select id="scope"></select></label></div>
+<label class="filter"><input type="checkbox" id="additions"> Only DHCP clients first seen after baseline</label>
+<p class="hint">First seen is the first observation by this collector. A lease records an address assignment. ARP records a neighbour visible to the collector.</p>
+<div id="edges"></div></section></section>
+<p id="status" role="status"></p>
+</main>
+<script src="house-data.js"></script><script src="phaser.min.js"></script><script src="console.js"></script><script src="game.js"></script>
+</body></html>
