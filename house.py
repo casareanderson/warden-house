@@ -6,6 +6,7 @@ import os
 import pkgutil
 import sqlite3
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,10 +14,13 @@ from urllib.parse import urlsplit
 
 from agent_bridge import serve_stdio
 from discovery import collect, init_db
+from importer import process_file
 
 ASSETS = {"index.html": "text/html; charset=utf-8", "house.css": "text/css",
           "phaser.min.js": "text/javascript", "game.js": "text/javascript",
           "console.js": "text/javascript", "house-data.js": "text/javascript", "warden.svg": "image/svg+xml"}
+
+EXAMPLE_IMPORT = None  # lazily populated by get_example_import()
 
 
 def response(path, snapshot):
@@ -40,13 +44,17 @@ def serve(db, options):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            path_ = urlsplit(self.path).path
+            # Example import endpoint — POST preferred, but GET also works for convenience
+            if path_ == "/api/example-import":
+                return self._handle_example_import()
             allowed = {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
             if self.server.server_port == 80:
                 allowed.update(("localhost", "127.0.0.1"))
             if self.headers.get("Host") not in allowed:
                 self.send_error(403)
                 return
-            code, kind, data = response(urlsplit(self.path).path, current)
+            code, kind, data = response(path_, current)
             self.send_response(code)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(data)))
@@ -54,6 +62,80 @@ def serve(db, options):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
+
+        def _handle_example_import(self):
+            global EXAMPLE_IMPORT
+            if EXAMPLE_IMPORT is None:
+                try:
+                    from importer import load_example as le
+                    EXAMPLE_IMPORT = le().encode()
+                except Exception:
+                    EXAMPLE_IMPORT = b'{"error":"example module unavailable"}\n'
+            # Write to temp file in state dir so process_file can read it
+            tmp_path = options.state_dir / "_tmp_example.json"
+            try:
+                tmp_path.write_bytes(EXAMPLE_IMPORT)
+            except OSError:
+                pass  # best effort; process_file will handle missing file
+            result = process_file(tmp_path, db)
+            reply = json.dumps({"source": "offline example", "valid": result.valid,
+                                "skipped": result.skipped, "errors": result.errors}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def do_POST(self):
+            path_ = urlsplit(self.path).path
+            allowed = {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
+            if self.server.server_port == 80:
+                allowed.update(("localhost", "127.0.0.1"))
+            if self.headers.get("Host") not in allowed:
+                self.send_error(403)
+                return
+            if path_ == "/api/example-import":
+                return self._handle_example_import()
+            if path_ != "/api/import":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length) if length else b""
+            except Exception:
+                body = b""
+            # If body is JSON with a 'data_file' key pointing to an existing path, use it
+            import_path = None
+            try:
+                payload = json.loads(body)
+                fp = payload.get("data_file", "")
+                if isinstance(fp, str) and fp and Path(fp).exists():
+                    import_path = Path(fp)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            # Otherwise write raw body to a temp file and process it
+            if import_path is None:
+                fh = tempfile.NamedTemporaryFile(suffix=".json", delete=True, dir=str(options.state_dir))
+                fh.write(body)
+                fh.flush()
+                import_path = Path(fh.name)
+            try:
+                result = process_file(import_path, db)
+                reply = json.dumps(result.to_dict()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(reply)
+            except Exception as exc:
+                error_body = json.dumps({"error": str(exc)}).encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(error_body)))
+                self.end_headers()
+                self.wfile.write(error_body)
 
         def log_message(self, *args):
             pass

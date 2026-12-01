@@ -8,6 +8,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from importer import IMPORT_SCOPE, MAX_AGE_HOURS
+
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 LEASE_FILES = (Path("/var/lib/misc/dnsmasq.leases"), Path("/tmp/dhcp.leases"),
                Path("/var/lib/dnsmasq/dnsmasq.leases"))
@@ -132,6 +134,22 @@ def local_services():
     return sorted(services)
 
 
+def collect_count(db):
+    """Return total distinct devices (targets) currently tracked across all scopes."""
+    row = db.execute(
+        "SELECT COUNT(DISTINCT substr(identity, instr(identity, ':') + 1)) FROM edges WHERE identity LIKE 'device:%'").fetchone()
+    return row[0] if row else 0
+
+
+def _age_hours(iso_str, now):
+    """Compute hours between an ISO timestamp and a datetime."""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        return (now - dt).total_seconds() / 3600
+    except (ValueError, TypeError, AttributeError):
+        return 0.0
+
+
 def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None):
     now = at or datetime.now(timezone.utc)
     stamp = now.isoformat(timespec="seconds")
@@ -201,10 +219,34 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
         status = "Recorded" if current else "Last known"
         edges.append(dict(**d, parent=parent, target=target, source=source, status=status,
                           first_seen=first, last_seen=last, baseline=bool(baseline)))
+    # Import scope metadata — count imported devices for freshness label
+    netalertx_rows = 0
+    netalertx_first = None
+    non_collector_machines = set()
+    for parent, source, facts, first, last, baseline, current in rows:
+        if parent == IMPORT_SCOPE:
+            netalertx_rows += 1
+            if netalertx_first is None:
+                netalertx_first = first
+        d2 = json.loads(facts)
+        target_key = "device:" + d2["mac"]
+        if target_key not in ("collector",):
+            non_collector_machines.add(target_key)
+    # Build sources labels
+    if netalertx_rows > 0:
+        stale_label = "Stale import" if (netalertx_first and _age_hours(netalertx_first, now) > MAX_AGE_HOURS) \
+                      else ("Imported" if netalertx_first else "Imported — age unknown")
+        sources["Devices imported"] = stale_label
+    elif "Devices imported" in sources:
+        del sources["Devices imported"]
+    # Hermes gateway health
     agent = hermes_state(hermes, proc, now) if hermes else {"status": "Unavailable", "active": None}
-    if agent["active"] is not None:
+    if agent.get("active") is not None and isinstance(host.get("nodes"), list):
         host["nodes"].append(["Hermes gateway", f'{agent["active"]} active agents reported by the local gateway.'])
-    snapshot = dict(observed_at=stamp, sources=sources, machines=list(machines.values()), connections=edges, hermes=agent)
+    # Fresh start detection: only the collector has been seen so far
+    snapshot = dict(observed_at=stamp, sources=sources, machines=list(machines.values()),
+                    connections=edges, hermes=agent, _fresh_start=len(non_collector_machines) == 0,
+                    _imported_devices=netalertx_rows)
     db.execute("CREATE TABLE IF NOT EXISTS latest(id INTEGER PRIMARY KEY, payload TEXT)")
     db.execute("INSERT OR REPLACE INTO latest VALUES(1,?)", (json.dumps(snapshot),))
     return snapshot

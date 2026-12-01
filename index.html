@@ -9,6 +9,15 @@
 <header><div class="bar"><img src="warden.svg" width="34" height="34" alt=""><strong>warden</strong><span class="divider"></span><span>House</span><span class="tag" id="source">Example inventory</span></div>
 <nav aria-label="Workspace"><button id="hall-tab" aria-current="page">Machine hall</button><button id="connections-tab">Connections</button></nav></header>
 <main>
+<!-- Fresh-start welcome overlay (shown on first launch with no devices) -->
+<section id="fresh-start-panel" hidden>
+  <div class="panel fs-panel">
+    <h2>Fresh start</h2>
+    <p id="fs-intro">Nothing detected yet — this is a clean install. Here's what the collector found:</p>
+    <div id="fs-sources"></div>
+    <div id="fs-action"></div>
+  </div>
+</section>
 <section id="hall"><div class="title"><h1>Machine hall</h1><span id="room-count"></span></div>
 <div class="workspace"><div class="panel play"><div class="panel-head"><h2>Lab Run</h2><span id="location">Machine hall</span></div>
 <div id="game" aria-label="Side-scrolling homelab game"></div>

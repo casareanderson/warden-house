@@ -106,6 +106,155 @@ function renderEdges() {
   }
 }
 
+// ── Fresh-start welcome flow ──────────────────────────────────────────────
+
+function showFreshStartPanel(data) {
+  const panel = el('fresh-start-panel');
+  if (!panel) return;
+  panel.hidden = false;
+  const srcEl = el('fs-sources');
+  const actEl = el('fs-action');
+  srcEl.innerHTML = '';
+
+  // Show each source with its age
+  for (const [name, state] of Object.entries(data.sources)) {
+    const item = document.createElement('div');
+    item.className = 'fs-source-item';
+
+    // Determine staleness indicator
+    let ageText = '';
+    const isRead = state === 'Read';
+    if (isRead && name === 'DHCP') {
+      // Try to extract timestamp from "File updated ..." message
+      const tsMatch = state.match(/File updated ([\d\-T:+Z]+)/);
+      if (tsMatch) {
+        const fileAgeMs = Date.now() - Date.parse(tsMatch[1]);
+        const hrs = Math.round(fileAgeMs / 3600000);
+        ageText = hrs + 'h old';
+      }
+    } else if (name === 'ARP') {
+      ageText = 'live';
+    } else if (name === 'IPv4 routes') {
+      ageText = 'live';
+    } else if (state.startsWith('Stale')) {
+      ageText = '⚠ Stale';
+    } else if (state === 'Unavailable' || state === 'No lease file') {
+      ageText = '—';
+    }
+
+    const badge = document.createElement('span');
+    badge.className = 'fs-badge fs-' + (ageText.includes('Stale') ? 'warn' : isRead ? 'ok' : 'missing');
+    badge.textContent = ageText || state;
+    item.append(document.createTextNode(name), badge);
+    srcEl.append(item);
+  }
+
+  // Action buttons based on what's available
+  if (actEl) {
+    actEl.innerHTML = '';
+    const importedCount = data._imported_devices || 0;
+    const hasDevices = data.machines.length > 1; // More than just collector
+
+    if (!hasDevices && importedCount === 0) {
+      // Nothing detected — offer import options
+      actEl.innerHTML = '<p class="fs-hint">Nothing detected yet. Import your network inventory or configure DHCP leases below.</p>';
+      const btnImport = createActionButton('📥 Import NetAlertX export', 'import-btn', () => openImportDialog());
+      const btnExample = createActionButton('▶ Try with example data', 'example-btn', useOfflineExample);
+      const btnSkip = createActionButton('Continue anyway →', 'skip-btn', skipFreshStart);
+      actEl.append(btnImport, btnExample, btnSkip);
+    } else if (!hasDevices && importedCount > 0) {
+      actEl.innerHTML = `<p class="fs-hint">${importedCount} device(s) imported. Click "Explore" to enter any room, or add local discoveries below.</p>`;
+      actEl.append(createActionButton('← Explore imported rooms', 'explore-btn', skipFreshStart));
+    } else if (importedCount > 0) {
+      actEl.innerHTML = `<p class="fs-hint">You have local discoveries plus ${importedCount} imported device(s).</p>`;
+      actEl.append(createActionButton('← Start exploring', 'explore-btn', skipFreshStart));
+    }
+  }
+}
+
+function createActionButton(text, id, onClick) {
+  const btn = document.createElement('button');
+  btn.textContent = text;
+  btn.id = id;
+  btn.onclick = onClick;
+  return btn;
+}
+
+function openImportDialog() {
+  // Use the built-in file picker approach — trigger an <input type=file> click
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.onchange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      await uploadImport(file);
+    } catch(err) {
+      const msgEl = document.createElement('p');
+      msgEl.className = 'fs-error';
+      msgEl.textContent = 'Import failed: ' + err.message;
+      el('fs-action').prepend(msgEl);
+    }
+  };
+  input.click();
+}
+
+async function uploadImport(file) {
+  // Send file contents as raw body in POST request
+  const content = await file.text();
+  const resp = await fetch('/api/import', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: content
+  });
+  if (!resp.ok) throw new Error(`Server returned ${resp.status}`);
+  const data = await resp.json();
+  // Show results
+  const summary = document.createElement('div');
+  summary.className = 'fs-import-result';
+  summary.innerHTML = `<strong>${data.valid} devices imported</strong>${data.errors.length ? '<br>' + data.errors.join('<br>') : ''}`;
+  el('fs-action').prepend(summary);
+  refreshInventory();
+}
+
+function useOfflineExample() {
+  // Use the server-side example import (avoids browser CORS / file read issues)
+  fetch('/api/example-import', {method: 'POST'}).then(async (r) => {
+    if (r.ok) {
+      const data = await r.json();
+      el('fs-action').innerHTML = '<div class="fs-import-result"><strong>' + data.valid +
+        ' devices imported</strong>' + (data.errors.length ? '<br>' + data.errors.join('<br>') : '') + '</div>';
+      refreshInventory();
+    } else {
+      throw new Error('Server error');
+    }
+  }).catch((e) => {
+    el('fs-action').innerHTML = '<p class="fs-error">Could not load example data.</p>';
+  });
+}
+
+function skipFreshStart() {
+  const panel = el('fresh-start-panel');
+  if (panel) panel.hidden = true;
+}
+
+async function refreshInventory() {
+  try {
+    const res = await fetch('/api/inventory', {cache: 'no-store'});
+    if (!res.ok) throw new Error('Inventory request failed');
+    const data = await res.json();
+    if (inventory?.observed_at !== data.observed_at) {
+      showSnapshot(data);
+      if (data._fresh_start && data.machines.length <= 1) {
+        showFreshStartPanel(data);
+      }
+    }
+  } catch(e) {
+    console.error('Inventory refresh failed:', e);
+  }
+}
+
 function showSnapshot(data) {
   if (!Array.isArray(data.machines) || !Array.isArray(data.connections)) throw new Error('Invalid inventory');
   inventory = data;
@@ -158,7 +307,14 @@ async function startHouse(startGame) {
       const res = await fetch('api/inventory', {cache:'no-store'});
       if (!res.ok) throw new Error('Inventory request failed');
       const data = await res.json();
-      if (inventory?.observed_at !== data.observed_at) showSnapshot(data);
+      if (inventory?.observed_at !== data.observed_at) {
+        showSnapshot(data);
+        // Show fresh-start panel if needed
+        const isNew = inventory._fresh_start && data.machines.length <= 1;
+        if (isNew) {
+          setTimeout(() => showFreshStartPanel(data), 100);
+        }
+      }
       el('source').textContent = inventoryLabel;
       el('status').textContent = Date.now() - Date.parse(data.observed_at) > 90000 ? 'Collector snapshot is stale.' : '';
       if (!started) {
