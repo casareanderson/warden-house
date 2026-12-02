@@ -14,7 +14,9 @@ class LabRun extends Phaser.Scene{
   g.fillStyle(0x607c54);g.fillRect(0,0,128,28);g.fillStyle(0x62a0b0);g.fillRect(0,0,128,8);g.lineStyle(2,0x435c45);for(let x=0;x<128;x+=32)g.strokeRect(x,8,32,20);g.generateTexture('tile',128,28);g.clear();
   g.fillStyle(0x253e3e);g.fillRect(0,0,86,136);g.fillStyle(0x739789);g.fillRect(7,7,72,120);for(let y=14;y<112;y+=25){g.fillStyle(0x254b43);g.fillRect(13,y,60,19);g.fillStyle(0xbce588);g.fillRect(65,y+6,6,6)}g.generateTexture('rack',86,136);g.clear();
   g.fillStyle(0x73533d);g.fillRect(0,72,96,12);g.fillStyle(0x314d49);g.fillRect(10,15,76,58);g.fillStyle(0x99d2b7);g.fillRect(17,22,62,38);g.fillStyle(0xe1efbb);g.fillRect(25,31,26,5);g.generateTexture('terminal',96,84);g.clear();
-  g.fillStyle(0xe5b75d);g.fillRect(6,0,26,8);g.fillStyle(0x5a4032);g.fillRect(10,8,20,8);g.fillStyle(0xe0ab84);g.fillRect(8,16,24,16);g.fillStyle(0x427f75);g.fillRect(6,32,28,23);g.fillStyle(0x374b56);g.fillRect(7,55,10,11);g.fillRect(21,55,10,11);g.generateTexture('hero',38,66);g.destroy();
+  g.fillStyle(0xe5b75d);g.fillRect(6,0,26,8);g.fillStyle(0x5a4032);g.fillRect(10,8,20,8);g.fillStyle(0xe0ab84);g.fillRect(8,16,24,16);g.fillStyle(0x427f75);g.fillRect(6,32,28,23);g.fillStyle(0x374b56);g.fillRect(7,55,10,11);g.fillRect(21,55,10,11);g.generateTexture('hero',38,66);g.clear();
+  // Access-point icon: rounded box with two antenna lines on top
+  g.fillStyle(0x4a6a5a);g.fillRoundedRect(10,20,40,36,6);g.fillRect(28,10,4,10);g.fillRect(20,14,4,6);g.lineStyle(2,0x99d2b7);g.moveTo(32,20);g.lineTo(32,10);g.moveTo(28,16);g.lineTo(24,8);g.strokePath();g.generateTexture('ap',60,60);g.destroy();
   }
   const sample = inventory.machines;
   const requestedRoom = this.scene.settings.data?.room;
@@ -44,14 +46,24 @@ class LabRun extends Phaser.Scene{
   for(let x=64;x<width+64;x+=128)this.surfaces.create(x,544,'tile');
   if(inside){
    this.portal(105,'OUT',null);
-   const items=[...machine.nodes,['Connections',connectionSummary(machine)]];
-   items.forEach(([title,detail],i)=>this.cartridge(356+200*i,title,detail,i));
+   let apEntries=[...machine.nodes];
+   if (machine.kind==='Access point') {
+    const clients=(inventory.connections||[]).filter(c=>c.parent===machine.id&&c.source==='hostapd');
+    clients.forEach((c)=>{
+     const f=JSON.parse(c.facts||'{}');
+     const sig=f.signal!=null?' · signal '+f.signal+' dBm':'';
+     const flags=f.flags?' · '+f.flags:'';
+     apEntries.push(['Client: '+(c.name||c.mac),(c.mac)+sig+flags]);
+    });
+   }
+   apEntries.push(['Connections',connectionSummary(machine)]);
+   apEntries.forEach(([title,detail],i)=>this.cartridge(356+200*i,title,detail,i));
    this.open(machine);
   }else{
    hall.forEach((m,i)=>{
     const x=330+i*365;
     this.stations.push({x,m});
-    this.add.image(x-84,530,m.type==='rack'?'rack':'terminal').setOrigin(.5,1)
+    this.add.image(x-84,530,{rack:'rack','access-point':'ap',terminal:'terminal'}[m.type]||'terminal').setOrigin(.5,1)
      .setInteractive({useHandCursor:true}).on('pointerdown',()=>this.open(m));
     this.portal(x,m.name,start+i);
    });
@@ -87,7 +99,7 @@ class LabRun extends Phaser.Scene{
  }
  paintWorld(width,machine){
   const wall=this.add.graphics();
-  const palettes={rack:0x355b67,pc:0x5a507a,nas:0x396666,screen:0x416453,router:0x555679};
+  const palettes={rack:0x355b67,pc:0x5a507a,nas:0x396666,screen:0x416453,router:0x555679,'access-point':0x4a6a5a};
   wall.fillStyle(machine?(palettes[machine.type]||0x365665):0x243951).fillRect(0,0,width,576);
   for(let x=0;x<width;x+=180){
    wall.fillStyle(0x233744).fillRect(x+9,142,162,175);
@@ -178,7 +190,17 @@ class LabRun extends Phaser.Scene{
  open(m){
   this.closest=m.id;
   this.seen.add(m.id);
-  const entries=[...m.nodes,['Connections',connectionSummary(m)]];
+  let entries=[...m.nodes];
+  if (m.kind==='Access point') {
+   const clients=(inventory.connections||[]).filter(c=>c.parent===m.id&&c.source==='hostapd');
+   clients.forEach((c)=>{
+    const f=JSON.parse(c.facts||'{}');
+    const sig=f.signal!=null?' · signal '+f.signal+' dBm':'';
+    const flags=f.flags?' · '+f.flags:'';
+    entries.push(['Client: '+(c.name||c.mac),(c.mac)+sig+flags]);
+   });
+  }
+  entries.push(['Connections',connectionSummary(m)]);
   const rows=entries.map(([title,detail],index)=>{
    const key=JSON.stringify([this.sample[this.room]?.id,index]);
    return `<div class="node" data-item="${labEscape(key)}"><b>${labEscape(title)}</b><small>${labEscape(detail)}</small></div>`;

@@ -14,7 +14,7 @@ def build():
     OUTPUT.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         for name in (*ASSETS, "house.py", "discovery.py", "agent_bridge.py",
-                      "importer.py", "LICENSE", "PHASER-LICENSE.md", "README.md"):
+                      "importer.py", "hostapd_importer.py", "LICENSE", "PHASER-LICENSE.md", "README.md"):
             shutil.copyfile(ROOT/name, Path(tmp)/name)
         zipapp.create_archive(tmp, OUTPUT, interpreter="/usr/bin/env python3", main="house:main", compressed=True)
     print(OUTPUT)

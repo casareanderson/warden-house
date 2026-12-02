@@ -102,10 +102,13 @@ def handle(message, directory):
             data = read_latest(directory)
             if name == "router_additions":
                 records = [r for r in data["connections"] if r["source"] == "DHCP" and r["baseline"] is False]
+                ap_connections = [r for r in data["connections"] if r["source"] == "hostapd"]
                 data = {
                     "observed_at": data["observed_at"],
                     "dhcp": data["sources"]["DHCP"],
+                    "wifi_aps": data["sources"].get("Wi-Fi APs", "Not configured"),
                     "additions": sorted(records, key=lambda r: r["first_seen"], reverse=True),
+                    "wifi_clients": len(ap_connections),
                 }
             elif name == "events_query":
                 tw = args.get("time_window", "24h")

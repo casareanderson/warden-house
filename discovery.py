@@ -9,14 +9,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from importer import IMPORT_SCOPE, MAX_AGE_HOURS
+from hostapd_importer import HOSTAPD_SCOPE_PREFIX, parse_hostapd_json
 
+# Pattern for valid MAC addresses — used everywhere
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 LEASE_FILES = (Path("/var/lib/misc/dnsmasq.leases"), Path("/tmp/dhcp.leases"),
                Path("/var/lib/dnsmasq/dnsmasq.leases"))
 _prev_snapshots: dict[str, dict[str, dict]] = {}  # scope -> {mac -> {ip, name}}
 
+
 def _get_prev_snapshots():
     return _prev_snapshots
+
 
 def _set_prev_snapshots(val):
     global _prev_snapshots
@@ -154,7 +158,6 @@ def _age_hours(iso_str, now):
 
 def _insert_edge(db, scope, data, at, baseline=False, kind="DHCP"):
     """Insert/merge a single edge observation."""
-    # Strip internal markers and parent from stored facts; parent lives in edges table.
     row = {k: v for k, v in data.items() if not k.startswith("_") and k != "parent"}
     if kind == "ARP":
         identity = json.dumps([data["mac"], data["ip"], data["interface"]])
@@ -168,7 +171,6 @@ def _insert_edge(db, scope, data, at, baseline=False, kind="DHCP"):
 
 
 def _snap_from_rows(rows):
-    """Build per-MAC snapshot from edge-row dicts."""
     snap = {}
     for r in rows:
         d = json.loads(r["facts"])
@@ -177,7 +179,6 @@ def _snap_from_rows(rows):
 
 
 def _compare_scopes(prev_snaps, curr_rows, at):
-    """Compare current rows against previous snapshot; emit event list."""
     events = []
     curr_by_scope = {}
     for r in curr_rows:
@@ -188,7 +189,6 @@ def _compare_scopes(prev_snaps, curr_rows, at):
         prev = prev_snaps.get(scope, {})
         curr = _snap_from_rows(rows)
 
-        # New appearance
         for mac in sorted(set(curr) - set(prev)):
             d = curr[mac]
             events.append({
@@ -197,7 +197,6 @@ def _compare_scopes(prev_snaps, curr_rows, at):
                 "details": json.dumps({"ip": d["ip"], "name": d["name"] or "", "parent": scope}),
                 "source_time": at, "source_label": rows[0]["source"]})
 
-        # Changed — IP or name moved
         for mac in sorted(set(prev) & set(curr)):
             changed = {}
             if prev[mac].get("ip") != curr[mac].get("ip"):
@@ -211,7 +210,6 @@ def _compare_scopes(prev_snaps, curr_rows, at):
                     "details": json.dumps(changed | {"parent": scope}),
                     "source_time": at, "source_label": rows[0]["source"]})
 
-        # Disappeared — was present, no longer seen
         for mac in sorted(set(prev) - set(curr)):
             events.append({
                 "scope": scope, "identity": "device:" + mac,
@@ -223,12 +221,8 @@ def _compare_scopes(prev_snaps, curr_rows, at):
 
 
 def record_changes(db, at, prev_snaps):
-    """Detect changes since last collection, insert events, return new snapshots."""
-    # Use Row factory to get dict-like access
     db.row_factory = sqlite3.Row
-    rows = list(db.execute(
-        "SELECT parent, source, facts FROM edges ORDER BY parent, identity"))
-
+    rows = list(db.execute("SELECT parent, source, facts FROM edges ORDER BY parent, identity"))
     events = _compare_scopes(prev_snaps, rows, at)
 
     counter = 0
@@ -240,22 +234,17 @@ def record_changes(db, at, prev_snaps):
             (ev["scope"], ev["identity"], ev["kind"], ev["observed_at"],
              ev["details"], ev["source_time"], ev["source_label"]))
 
-    # Build new snapshots keyed by scope
     new_snaps = {}
     for r in rows:
         s = r["parent"]
         new_snaps.setdefault(s, []).append(r)
     for s, sr in new_snaps.items():
         new_snaps[s] = _snap_from_rows(sr)
-
-    # Restore default row factory
     db.row_factory = None
-
     return events, new_snaps
 
 
 def query_events(db, time_window="24h", scope=None):
-    """Return events within *time_window* hours, optionally scoped."""
     cutoff = f"(datetime('now') - INTERVAL '{time_window}' HOUR)"
     sql = "SELECT id, scope, identity, kind, observed_at, details, source_time, source_label FROM events WHERE observed_at > ?"
     params = [cutoff]
@@ -267,7 +256,6 @@ def query_events(db, time_window="24h", scope=None):
 
 
 def count_events_since(db, time_window="24h", scope=None):
-    """Count events within *time_window*, optionally scoped."""
     cutoff = f"(datetime('now') - INTERVAL '{time_window}' HOUR)"
     sql = "SELECT COUNT(*) FROM events WHERE observed_at > ?"
     params = [cutoff]
@@ -278,7 +266,7 @@ def count_events_since(db, time_window="24h", scope=None):
     return row[0] if row else 0
 
 
-def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None):
+def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None, hostapd=None):
     now = at or datetime.now(timezone.utc)
     stamp = now.isoformat(timespec="seconds")
     sources = {}
@@ -294,7 +282,8 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
 
     routes = read("IPv4 routes", proc / "net/route")
     via, interface = gateway(routes or "")
-    lease_file = leases or next((p for p in LEASE_FILES if p.is_file()), None)
+    leases_path = Path(leases) if isinstance(leases, str) else leases
+    lease_file = leases_path or next((p for p in LEASE_FILES if p.is_file()), None)
     router_id = "gateway:" + router if router else "dhcp-scope"
     host = machine("collector", socket.gethostname(), "Collector", "Machine running Warden House.",
                    [["Default route", f"{via} via {interface}" if via else "No IPv4 gateway observed."]], "rack")
@@ -313,7 +302,6 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
                           interface=interface, status="Recorded", name=host["name"]))
     db.execute("UPDATE edges SET current=0")
 
-    # Read ARP — observe into list first, then insert
     arp_data = read("ARP", proc / "net/arp")
     if arp_data is not None:
         db.execute("INSERT OR IGNORE INTO sources VALUES (?)", ("collector",))
@@ -323,14 +311,11 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
             obs["parent"] = "collector"
             _insert_edge(db, "collector", obs, stamp, False, kind="ARP")
 
-    # Read DHCP leases
     dhcp_rows_list = []
     if lease_file:
         content = read("DHCP", lease_file)
         if content is not None:
-            base_baseline_raw = not db.execute(
-                "SELECT 1 FROM sources WHERE scope=?", (router_id,)).fetchone()
-            # Register scope AFTER baseline check (matches original order)
+            base_baseline_raw = not db.execute("SELECT 1 FROM sources WHERE scope=?", (router_id,)).fetchone()
             db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (router_id,))
             for obs in observations("DHCP", content, now.timestamp()):
                 obs["parent"] = router_id
@@ -339,7 +324,6 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
                 for obs in dhcp_rows_list:
                     _insert_edge(db, router_id, obs, stamp, bool(base_baseline_raw))
             else:
-                # Empty successful read — register scope, source already set by read()
                 db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (router_id,))
                 db.execute("UPDATE edges SET current=0 WHERE scope=?", (router_id,))
             try:
@@ -349,6 +333,59 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
                 pass
     else:
         sources["DHCP"] = "No lease file"
+
+    # Read hostapd client snapshots — Wi-Fi association evidence
+    if hostapd is not None:
+        hostapd_path = Path(hostapd) if isinstance(hostapd, str) else hostapd
+        try:
+            hp_content = hostapd_path.read_text(errors="replace")
+        except OSError:
+            sources["Wi-Fi APs"] = "Unavailable"
+            hostapd = None
+
+        if hostapd is not None and hp_content:
+            ap_info, rows, errors, bad_count = parse_hostapd_json(hp_content.encode())
+            if ap_info is not None:
+                ap_scope_key = HOSTAPD_SCOPE_PREFIX + ap_info["bssid"]
+                db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (ap_scope_key,))
+                db.execute(
+                    """INSERT INTO edges(scope, identity, parent, source, facts, first_seen, last_seen, baseline, current)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1)
+                       ON CONFLICT(scope, identity) DO UPDATE SET
+                       facts=excluded.facts, last_seen=max(excluded.last_seen, edges.last_seen), current=1""",
+                    (ap_scope_key, ap_scope_key, ap_scope_key, "hostapd",
+                     json.dumps({"bssid": ap_info["bssid"], "interface": ap_info.get("interface",""),
+                                 "type": "access-point"}), stamp, stamp),
+                )
+                machines[ap_scope_key] = machine(ap_scope_key, ap_scope_key, "Access point",
+                    "OpenWrt access point on %s (%s MHz).%s" % (
+                        ap_info.get("interface",""), ap_info.get("freq",""),
+                        "\nRun hostapd_cli list_sta all_json for full export." if not rows else ""),
+                    [], "access-point")
+                inserted = 0
+                for mac, info in rows:
+                    identity = "device:" + mac
+                    facts = json.dumps(info | {"ip": ""})
+                    db.execute(
+                        """INSERT INTO edges(scope, identity, parent, source, facts, first_seen, last_seen, baseline, current)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 1)
+                           ON CONFLICT(scope, identity) DO UPDATE SET
+                           facts=excluded.facts, last_seen=max(excluded.last_seen, edges.last_seen), current=1""",
+                        (ap_scope_key, identity, ap_scope_key, "hostapd", facts, stamp, stamp),
+                    )
+                    inserted += 1
+                try:
+                    modified = datetime.fromtimestamp(hostapd_path.stat().st_mtime, timezone.utc)
+                    sources["Wi-Fi APs"] = ("File updated " + modified.isoformat(timespec="seconds")
+                                            if inserted else "AP read — no stations")
+                except OSError:
+                    sources["Wi-Fi APs"] = ("Read — %d station(s)" % inserted) if inserted else "Read — empty"
+            else:
+                sources["Wi-Fi APs"] = "Invalid snapshot"
+        elif hostapd is None:
+            sources["Wi-Fi APs"] = "No snapshot provided"
+    else:
+        sources["Wi-Fi APs"] = "Not configured"
 
     # Record changes and emit events
     events = []
@@ -368,23 +405,42 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
     if (lease_file and router_id == "dhcp-scope") or any(r[0] == "dhcp-scope" for r in rows):
         machines["dhcp-scope"] = machine("dhcp-scope", "DHCP leases", "DHCP inventory",
             "Lease source with no configured router address.", [], "router")
+    # Access-point rooms appear when hostapd evidence exists
+    ap_scope_keys = set(
+        r[0] for r in rows if r[1] == "hostapd" and r[0].startswith(HOSTAPD_SCOPE_PREFIX))
+    for scope_key in sorted(ap_scope_keys):
+        if scope_key not in machines:
+            iface_raw = ""
+            freq_raw = ""
+            try:
+                row_facts = json.loads(
+                    db.execute("SELECT facts FROM edges WHERE scope=? AND identity=? AND source='hostapd'",
+                               (scope_key, scope_key)).fetchone()[0])
+                iface_raw = row_facts.get("interface", "")
+                freq_raw = row_facts.get("freq", "")
+            except (sqlite3.Error, TypeError):
+                pass
+            intro = "OpenWrt access point on %s (%s MHz)." % (iface_raw or "", freq_raw or "")
+            machines[scope_key] = machine(scope_key, scope_key, "Access point", intro, [], "access-point")
     for parent, source, facts, first, last, baseline, current in rows:
         d = json.loads(facts)
+        # Skip the AP's own self-reference edge; AP room handled above.
+        if source == "hostapd" and not d.get("mac"):
+            continue
         if parent not in machines and parent.startswith("gateway:"):
             machines[parent] = machine(parent, parent[8:], "Router", "Previously configured DHCP router.", [], "router")
-        # Gateway aliases require current ARP evidence on the default-route interface.
         target = "device:" + d["mac"]
         if current and source == "ARP" and d["ip"] == via and d["interface"] == interface:
             target = "gateway:" + via
         if target not in machines:
-            machines[target] = machine(target, d["name"] or d["ip"], "Device",
-                "Device identified by its observed MAC address.", [["IPv4 address", d["ip"]], ["MAC address", d["mac"]]])
-        elif d["name"] and machines[target]["name"] == d["ip"]:
-            machines[target]["name"] = d["name"]
+            machines[target] = machine(target, d.get("name") or d.get("ip", target), "Device",
+                "Device identified by its observed MAC address.",
+                [["IPv4 address", d.get("ip", "")], ["MAC address", d.get("mac", "")]])
+        elif d.get("name") and machines[target]["name"] == d.get("ip"):
+            machines[target]["name"] = d.get("name")
         status = "Recorded" if current else "Last known"
         edges.append(dict(**d, parent=parent, target=target, source=source, status=status,
                           first_seen=first, last_seen=last, baseline=bool(baseline)))
-    # Import scope metadata — count imported devices for freshness label
     netalertx_rows = 0
     netalertx_first = None
     non_collector_machines = set()
@@ -394,23 +450,21 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
             if netalertx_first is None:
                 netalertx_first = first
         d2 = json.loads(facts)
+        if not d2.get("mac"):
+            continue
         target_key = "device:" + d2["mac"]
         if target_key not in ("collector",):
             non_collector_machines.add(target_key)
-    # Build sources labels
     if netalertx_rows > 0:
         stale_label = "Stale import" if (netalertx_first and _age_hours(netalertx_first, now) > MAX_AGE_HOURS) \
                       else ("Imported" if netalertx_first else "Imported — age unknown")
         sources["Devices imported"] = stale_label
     elif "Devices imported" in sources:
         del sources["Devices imported"]
-    # Hermes gateway health
     agent = hermes_state(hermes, proc, now) if hermes else {"status": "Unavailable", "active": None}
     if agent.get("active") is not None and isinstance(host.get("nodes"), list):
         host["nodes"].append(["Hermes gateway", f'{agent["active"]} active agents reported by the local gateway.'])
-    # Count events for this period
     event_count = count_events_since(db)
-    # Fresh start detection: only the collector has been seen so far
     snapshot = dict(observed_at=stamp, sources=sources, machines=list(machines.values()),
                     connections=edges, hermes=agent, _fresh_start=len(non_collector_machines) == 0,
                     _imported_devices=netalertx_rows, _events=event_count)
@@ -419,6 +473,7 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
     return snapshot
 
 
-def collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None):
+def collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None, hostapd=None):
     with db:
-        return _collect(db, leases, router, hermes, proc, at)
+        return _collect(db, leases, router, hermes, proc, at, hostapd)
+

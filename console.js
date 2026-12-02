@@ -80,12 +80,36 @@ function renderEdges() {
     const target = machineById.get(e.target)?.name || e.target;
     heading.textContent = parent + ' → ' + target;
     const meta = document.createElement('small');
-    const change = e.baseline == null ? '' : e.baseline ? 'Initial baseline' : 'First seen after baseline';
-    meta.textContent = [e.source, change, e.status].filter(Boolean).join(' · ');
+    try {
+      if (e.source === 'hostapd') {
+        const facts = JSON.parse(e.facts || '{}');
+        const parts = ['Wi-Fi'];
+        if (facts.signal !== undefined) parts.push('signal ' + facts.signal + ' dBm');
+        if (facts.flags) parts.push(facts.flags);
+        const ageStr = _freshnessHint(e.last_seen);
+        if (ageStr) parts.push(ageStr);
+        meta.textContent = parts.join(' · ');
+      } else {
+        const change = e.baseline == null ? '' : e.baseline ? 'Initial baseline' : 'First seen after baseline';
+        meta.textContent = [e.source, change, e.status].filter(Boolean).join(' · ');
+      }
+    } catch(_) { meta.textContent = e.source; }
     heading.append(meta);
     row.append(heading);
     const facts = document.createElement('dl');
-    for (const [label,value] of [['Evidence', {DHCP:'Router lease record', ARP:'Collector neighbour cache', Route:'Collector default route'}[e.source]],
+    const evidenceDesc = {DHCP:'Router lease record', ARP:'Collector neighbour cache', Route:'Collector default route', hostapd:'Wi-Fi station association'}[e.source] || e.source;
+    const evidencePairs = [['Evidence', evidenceDesc]];
+    if (e.source === 'hostapd') {
+      try {
+        const f = JSON.parse(e.facts || '{}');
+        if (f.signal !== undefined) evidencePairs.push(['Signal', f.signal + ' dBm']);
+        if (f.flags) evidencePairs.push(['Flags', f.flags]);
+        if (f.rx_bytes !== undefined) evidencePairs.push(['RX bytes', String(f.rx_bytes)]);
+        if (f.tx_bytes !== undefined) evidencePairs.push(['TX bytes', String(f.tx_bytes)]);
+        if (f.ssid) evidencePairs.push(['SSID', f.ssid]);
+      } catch(_) {}
+    }
+    for (const [label,value] of [...evidencePairs,
       ['Hostname', e.name], ['IPv4', e.ip], ['MAC', e.mac], ['Interface',e.interface],
       ['First observed',e.first_seen && formatTime(e.first_seen)], ['Last observed',e.last_seen && formatTime(e.last_seen)],
       ['Lease expires',e.expires && formatTime(e.expires)]]) {
@@ -105,6 +129,17 @@ function renderEdges() {
     row.append(facts,room);
     list.append(row);
   }
+}
+
+function _freshnessHint(timestamp) {
+  if (!timestamp) return '';
+  const then = Date.parse(timestamp);
+  if (isNaN(then)) return '';
+  const ageSec = (Date.now() - then) / 1000;
+  if (ageSec < 60) return Math.round(ageSec) + 's ago';
+  if (ageSec < 3600) return Math.round(ageSec / 60) + 'm ago';
+  if (ageSec < 86400) return Math.round(ageSec / 3600) + 'h ago';
+  return Math.round(ageSec / 86400) + 'd ago';
 }
 
 // ── Event timeline (change journal) ────────────────────────────────────

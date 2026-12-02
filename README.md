@@ -32,7 +32,41 @@ Open **Connections**, select the router under **Scope**, and enable **Only DHCP 
 | DHCP | An unexpired lease in the configured router’s file |
 | Last known | A previously observed record absent from the latest read, or a source currently unavailable |
 
-The first successful read of each source establishes its baseline. Later appearances are keyed by MAC for DHCP. A first observation can happen well after a device joined. A lease can persist after a device disconnects. IP and hostname changes on subsequent reads update the existing record. A changed or randomized MAC gets a separate identity. Without a router address, lease records appear under **DHCP leases**. Wi-Fi association, switch port, IPv6 and services on remote devices require other evidence sources.
+The first successful read of each source establishes its baseline. Later appearances are keyed by MAC for DHCP. A first observation can happen well after a device joined. A lease can persist after a device disconnects. IP and hostname changes on subsequent reads update the existing record. A changed or randomized MAC gets a separate identity. Without a router address, lease records appear under **DHCP leases**. Switch port, IPv6 and services on remote devices require other evidence sources.
+
+## See what your Wi-Fi access points report
+
+Warden House accepts optional OpenWrt hostapd client snapshots for Wi-Fi association evidence. Each snapshot maps stations to their access point with signal strength, auth flags, byte counters and association time. Devices are identified by MAC across scopes — a roaming client shows up under every AP it visits, but stays as one device room in the house.
+
+Owner export steps (read-only):
+
+1. Find your AP instance name (the bridge interface, typically `br-lan`). The socket lives at `/var/run/hostapd/<name>`.
+
+2. Export a complete client list:
+
+       hostapd_cli -p /var/run/hostapd/<instance> list_sta all_json \
+           > warden-house-hostapd.json
+
+3. Repeat on schedule (cron, systemd timer). Feed the file to Warden House:
+
+       python3 dist/warden-house.pyz --leases /path/to/dhcp.leases \
+           --router 192.0.2.1 --hostapd warden-house-hostapd.json
+
+Inside an AP room the room inspector lists connected clients with signal level and auth flags. In **Connections**, expand any Wi-Fi edge to see dBm, SSID, RX/TX byte counters and the last-observation freshness indicator. Only positively associated stations are accepted; non-connected or probe-only entries are ignored.
+
+Supported fields in a hostapd CLI JSON dump:
+
+| Field        | Required | Description                       |
+| ------------ | -------- | --------------------------------- |
+| mac          | Yes      | Client MAC address                |
+| rx_bytes     | No       | Received bytes since association  |
+| tx_bytes     | No       | Transmitted bytes since assoc     |
+| signal       | No       | Signal strength in dBm            |
+| assoc_time   | No       | Association epoch timestamp       |
+| flags        | No       | Auth/cipher flags string          |
+| ssid         | No       | Observed SSID                     |
+
+A snapshot with no stations is silently ignored. A missing or unreadable file reports ``Unavailable`` without altering history.
 
 The collection interval is 30 seconds. History persists in `$XDG_STATE_HOME/warden-house/history.sqlite3` or `~/.local/state/warden-house/history.sqlite3`. Use a separate `--state-dir` for each lab. Use `--once` to collect, update history and print JSON. The local service serves the current snapshot at `/api/inventory`. The executable includes fictional sample data. Runtime observations stay in the chosen state directory.
 

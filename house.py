@@ -37,7 +37,8 @@ def response(path, snapshot):
 
 def serve(db, options):
     def refresh():
-        return json.dumps(collect(db, options.leases, options.router, options.hermes_state)).encode()
+        return json.dumps(collect(db, options.leases, options.router, options.hermes_state,
+                                   hostapd=options.hostapd)).encode()
 
     current = refresh()
     changed = threading.Event()
@@ -166,6 +167,7 @@ def main():
     parser.add_argument("--leases", type=Path, help="dnsmasq lease file or refreshed export")
     parser.add_argument("--router", type=ipaddress.IPv4Address, help="router that issued the supplied leases")
     parser.add_argument("--hermes-state", type=Path, default=Path(os.environ.get("HERMES_HOME", Path.home()/".hermes"))/"gateway_state.json")
+    parser.add_argument("--hostapd", type=Path, help="hostapd JSON client snapshot for Wi-Fi association evidence")
     parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get("XDG_STATE_HOME", Path.home()/".local/state"))/"warden-house")
     parser.add_argument("--port", type=int, default=8080)
     mode = parser.add_mutually_exclusive_group()
@@ -185,7 +187,8 @@ def main():
     try:
         init_db(db)
         if options.once:
-            print(json.dumps(collect(db, options.leases, options.router, options.hermes_state), indent=2))
+            print(json.dumps(collect(db, options.leases, options.router, options.hermes_state,
+                                     hostapd=options.hostapd), indent=2))
         else:
             serve(db, options)
     finally:
