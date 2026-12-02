@@ -31,3 +31,22 @@ aside{max-height:70vh;overflow:auto}aside h1{font-size:22px;line-height:1.2;marg
 #fs-action button:first-child { border-color: var(--cyan); color: var(--cyan); }
 .fs-error { color: #e87a7a; font: 12px var(--mono); margin-top: 8px; }
 .fs-import-result { font: 12px var(--mono); padding: 8px; background: #1a3a2a; border-radius: 4px; margin-top: 8px; }
+
+/* ── Event timeline (change journal) ─────────────────────────────── */
+#event-count { color: var(--cyan); font: 12px var(--mono); margin-bottom: 6px; min-height: 1em; }
+#events-timeline { margin-bottom: 10px; }
+.event-card { display: flex; align-items: flex-start; gap: 8px; padding: 7px 0; border-bottom: 1px dashed var(--line); }
+.event-time { font: 11px var(--mono); color: var(--dim); white-space: nowrap; margin-top: 2px; min-width: 95px; }
+.event-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; }
+.event-body { flex: 1; }
+.event-device { font-size: 13px; color: var(--fg); font-weight: 600; }
+.event-kind { display: inline-block; font: 11px var(--mono); padding: 1px 5px; border-radius: 3px; margin-left: 6px; text-transform: uppercase; }
+.event-detail { font-size: 12px; color: var(--dim); margin-top: 2px; overflow-wrap: anywhere; }
+.event-source { font: 10px var(--mono); color: var(--dim); margin-top: 2px; }
+
+.kind-new .event-dot   { background: #4caf50; }
+.kind-changed .event-dot { background: #ff9800; }
+.kind-disappeared .event-dot { background: #e87a7a; }
+.kind-new .event-kind   { background: #1a3a2a; color: #7ee89a; }
+.kind-changed .event-kind { background: #3a3a1a; color: #e8c87a; }
+.kind-disappeared .event-kind { background: #3a2a2a; color: #e87a7a; }

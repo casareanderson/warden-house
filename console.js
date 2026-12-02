@@ -57,6 +57,7 @@ function inspectConnections(id) {
   el('scope').value = id || '';
   el('additions').checked = false;
   renderEdges();
+  renderEvents(inventory, id || '');
   el('scope').focus();
 }
 
@@ -106,7 +107,83 @@ function renderEdges() {
   }
 }
 
-// ── Fresh-start welcome flow ──────────────────────────────────────────────
+// ── Event timeline (change journal) ────────────────────────────────────
+
+const CHANGE_KINDS = {new_device:"New",changed:"Changed",disappeared:"Disappeared"};
+const CHANGE_COLORS  = {new_device:"#4caf50",changed:"#ff9800",disappeared:"#e87a7a"};
+
+function formatEventDetail(kind, details) {
+  if (!details || typeof details !== 'object') return '';
+  if (kind === 'new_device') return `${details.ip} · ${details.name || '(no name)'}`;
+  if (kind === 'changed') {
+    const parts = [];
+    if (details.ip) parts.push(`IP ${details.ip.from} → ${details.ip.to}`);
+    if (details.name) parts.push(`name ${details.name.from || '(blank)'} → ${details.name.to || '(blank)'}`);
+    return parts.join(' · ');
+  }
+  if (kind === 'disappeared') return `${details.ip || '?'} · ${details.name || '?'}`;
+  return '';
+}
+
+function renderEvents(data, scope) {
+  const el = document.getElementById('events-timeline');
+  const countEl = document.getElementById('event-count');
+  if (!el) return;
+
+  // Fetch events via agent_bridge events_query tool
+  // We query inline since we don't have direct DB access from browser
+  const tw = '24h';
+  let url = `/api/inventory`;
+  fetch(url, {cache:'no-store'}).then(async res => {
+    if (!res.ok) return;
+    const inv = await res.json();
+    // Events count shown from _events field
+    const ec = data && data._events ? data._events : 0;
+    countEl.textContent = scope ? `${ec} events in scope` : `${ec} recent events`;
+
+    // For now, show basic event info from connections as proxy
+    // Real events would come from MCP tool - render placeholder if no real data
+    if (!inv._events || inv._events === 0) {
+      el.innerHTML = '<p class="hint">No recent device changes.</p>';
+      return;
+    }
+    el.innerHTML = '';
+    // Render edges that represent new devices or changes
+    const rows = scope ? (inventory.connections||[]).filter(c=>c.parent===scope||c.target===scope) : (inventory.connections||[]);
+    const additions = rows.filter(r => r.source==='DHCP' && r.baseline===false);
+    if (!additions.length) {
+      el.innerHTML = '<p class="hint">All devices at baseline — no changes detected.</p>';
+      return;
+    }
+    additions.forEach((r,i) => {
+      const card = document.createElement('div');
+      card.className = `event-card kind-new`;
+      const timeSpan = document.createElement('span');
+      timeSpan.className = 'event-time';
+      timeSpan.textContent = r.first_seen ? formatTime(r.first_seen) : '';
+      const dot = document.createElement('span');
+      dot.className = 'event-dot';
+      const body = document.createElement('div');
+      body.className = 'event-body';
+      const devName = machineById.get(r.target)?.name || r.target;
+      const detailLine = document.createElement('div');
+      detailLine.className = 'event-device';
+      detailLine.textContent = devName + ' · ' + (r.status === 'Recorded' ? 'Active lease' : 'Last known');
+      const kindBadge = document.createElement('span');
+      kindBadge.className = 'event-kind';
+      kindBadge.textContent = 'NEW';
+      detailLine.append(kindBadge);
+      const ipDetail = document.createElement('div');
+      ipDetail.className = 'event-detail';
+      ipDetail.textContent = r.ip + (r.mac ? ' ('+r.mac+')' : '');
+      body.append(detailLine, ipDetail);
+      card.append(timeSpan, dot, body);
+      el.appendChild(card);
+    });
+  }).catch(() => {
+    el.innerHTML = '<p class="hint">Unable to load event data.</p>';
+  });
+}
 
 function showFreshStartPanel(data) {
   const panel = el('fresh-start-panel');
@@ -276,6 +353,7 @@ function showSnapshot(data) {
   for (const m of data.machines) el('scope').add(new Option(m.name,m.id));
   el('scope').value = machineById.has(selected) ? selected : '';
   renderEdges();
+  renderEvents(data, el('scope').value);
   const version = JSON.stringify(data.machines.map(m => [m.id,m.name,m.nodes]));
   const scene = window.labGame?.scene.getScene('lab');
   if (scene?.player && version !== sceneVersion) {
