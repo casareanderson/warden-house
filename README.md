@@ -2,6 +2,20 @@
 
 Warden House turns a Linux machine’s view of its network into a playable Phaser platformer. A host, an observed device or a gateway gets a room. Running services on the collector become cartridges you can inspect. The game uses Warden’s shield, dark console panels and blue and cyan accents.
 
+## Screenshots
+
+The bundled fictional inventory has seven rooms. Jump onto a doorway in the machine hall or choose a machine from the directory.
+
+![The player stands beside the Atlas and Beacon doorways, with the seven-machine directory below the game.](docs/screenshots/machine-hall.png)
+
+In **Connections**, filter the example router’s leases to see which clients the collector first observed after its baseline.
+
+![Beacon’s expanded DHCP record shows its example address, 192.0.2.11, and its first and last observation times.](docs/screenshots/router-connections.png)
+
+## How it compares with NetAlertX
+
+NetAlertX can scan multiple networks and send a notification when it discovers a device. Warden House uses one Linux collector’s observations to build a house you can explore. For example, open Beacon’s room, or inspect its router lease in **Connections** to see when the collector first recorded it. You can also bring a NetAlertX device export into Warden House. [NetAlertX features](https://github.com/netalertx/NetAlertX#features)
+
 ## Build and run
 
 Use Python 3.9 or later with SQLite and a modern browser. On the Linux machine whose network you want to observe, run these commands from the source directory.
