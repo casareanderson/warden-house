@@ -159,7 +159,7 @@ assert house.response("/history.sqlite3", b"{}")[0] == 404
             self.assertEqual([r["id"] for r in parsed], [1,2,3,4])
             self.assertEqual(parsed[0]["result"]["protocolVersion"], "2025-06-18")
             names = {tool["name"] for tool in parsed[1]["result"]["tools"]}
-            self.assertEqual(names, {"house_inventory", "router_additions"})
+            self.assertEqual(names, {"house_inventory", "router_additions", "events_query"})
             self.assertEqual(json.loads(parsed[2]["result"]["content"][0]["text"]), snapshot)
             self.assertEqual(json.loads(parsed[3]["result"]["content"][0]["text"])["additions"], [])
 
