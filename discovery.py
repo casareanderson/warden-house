@@ -13,6 +13,14 @@ from importer import IMPORT_SCOPE, MAX_AGE_HOURS
 MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 LEASE_FILES = (Path("/var/lib/misc/dnsmasq.leases"), Path("/tmp/dhcp.leases"),
                Path("/var/lib/dnsmasq/dnsmasq.leases"))
+_prev_snapshots: dict[str, dict[str, dict]] = {}  # scope -> {mac -> {ip, name}}
+
+def _get_prev_snapshots():
+    return _prev_snapshots
+
+def _set_prev_snapshots(val):
+    global _prev_snapshots
+    _prev_snapshots = val
 
 
 def timestamp():
@@ -70,26 +78,18 @@ def observations(kind, content, now, interface=None):
             yield row
 
 
-def record(db, source, parent, rows, at):
-    # Track each evidence source independently. An empty successful read is a baseline.
-    scope = json.dumps([source, parent])
-    baseline = not db.execute("SELECT 1 FROM sources WHERE scope=?", (scope,)).fetchone()
-    db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (scope,))
-    db.execute("UPDATE edges SET current=0 WHERE scope=?", (scope,))
-    for data in rows:
-        identity = json.dumps([data["mac"], data["ip"], data["interface"]]) if source == "ARP" else data["mac"]
-        db.execute("""INSERT INTO edges VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-            ON CONFLICT(scope, identity) DO UPDATE SET
-            facts=excluded.facts, last_seen=excluded.last_seen, current=1""",
-                   (scope, identity, parent, source, json.dumps(data), at, at, int(baseline)))
-
-
 def init_db(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS sources(scope TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS edges(scope TEXT, identity TEXT, parent TEXT, source TEXT,
             facts TEXT, first_seen TEXT, last_seen TEXT, baseline INTEGER, current INTEGER,
             PRIMARY KEY(scope,identity));
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope TEXT NOT NULL, identity TEXT NOT NULL, kind TEXT NOT NULL,
+            observed_at TEXT NOT NULL, details TEXT DEFAULT '{}',
+            source_time TEXT, source_label TEXT);
+        CREATE INDEX IF NOT EXISTS idx_events_scope_kind ON events(scope, kind);
+        CREATE INDEX IF NOT EXISTS idx_events_time ON events(observed_at);
     """)
 
 
@@ -107,7 +107,7 @@ def hermes_state(path, proc, now):
             return result
         if state["gateway_state"] != "running" or not 0 <= age <= 300:
             return dict(result, status="Last report inactive or stale", observed_at=updated.isoformat())
-        argv = (proc / str(pid) / "cmdline").read_bytes().lower().split(b"\0")
+        argv = (proc / str(pid) / "cmdline").read_bytes().lower().split(b"\x00")
         if any(b"hermes" in arg for arg in argv):
             return dict(status="Reporting", active=count, observed_at=updated.isoformat())
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
@@ -150,6 +150,134 @@ def _age_hours(iso_str, now):
         return 0.0
 
 
+# ── Change-journal helpers ────────────────────────────────────────────────
+
+def _insert_edge(db, scope, data, at, baseline=False, kind="DHCP"):
+    """Insert/merge a single edge observation."""
+    # Strip internal markers and parent from stored facts; parent lives in edges table.
+    row = {k: v for k, v in data.items() if not k.startswith("_") and k != "parent"}
+    if kind == "ARP":
+        identity = json.dumps([data["mac"], data["ip"], data["interface"]])
+    else:
+        identity = data["mac"]
+    db.execute("""INSERT INTO edges VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                  ON CONFLICT(scope, identity) DO UPDATE SET
+                  facts=excluded.facts, last_seen=excluded.last_seen, current=1""",
+               (scope, identity, data["parent"], kind,
+                json.dumps(row), at, at, int(baseline)))
+
+
+def _snap_from_rows(rows):
+    """Build per-MAC snapshot from edge-row dicts."""
+    snap = {}
+    for r in rows:
+        d = json.loads(r["facts"])
+        snap[d["mac"]] = {"ip": d.get("ip"), "name": d.get("name")}
+    return snap
+
+
+def _compare_scopes(prev_snaps, curr_rows, at):
+    """Compare current rows against previous snapshot; emit event list."""
+    events = []
+    curr_by_scope = {}
+    for r in curr_rows:
+        s = r["parent"]
+        curr_by_scope.setdefault(s, []).append(r)
+
+    for scope, rows in curr_by_scope.items():
+        prev = prev_snaps.get(scope, {})
+        curr = _snap_from_rows(rows)
+
+        # New appearance
+        for mac in sorted(set(curr) - set(prev)):
+            d = curr[mac]
+            events.append({
+                "scope": scope, "identity": "device:" + mac,
+                "kind": "new_device", "observed_at": at,
+                "details": json.dumps({"ip": d["ip"], "name": d["name"] or "", "parent": scope}),
+                "source_time": at, "source_label": rows[0]["source"]})
+
+        # Changed — IP or name moved
+        for mac in sorted(set(prev) & set(curr)):
+            changed = {}
+            if prev[mac].get("ip") != curr[mac].get("ip"):
+                changed["ip"] = {"from": prev[mac].get("ip"), "to": curr[mac].get("ip")}
+            if prev[mac].get("name") != curr[mac].get("name"):
+                changed["name"] = {"from": prev[mac].get("name") or "", "to": curr[mac].get("name") or ""}
+            if changed:
+                events.append({
+                    "scope": scope, "identity": "device:" + mac,
+                    "kind": "changed", "observed_at": at,
+                    "details": json.dumps(changed | {"parent": scope}),
+                    "source_time": at, "source_label": rows[0]["source"]})
+
+        # Disappeared — was present, no longer seen
+        for mac in sorted(set(prev) - set(curr)):
+            events.append({
+                "scope": scope, "identity": "device:" + mac,
+                "kind": "disappeared", "observed_at": at,
+                "details": json.dumps({"ip": prev[mac].get("ip"), "name": prev[mac].get("name", "")}),
+                "source_time": at, "source_label": "evidence"})
+
+    return events
+
+
+def record_changes(db, at, prev_snaps):
+    """Detect changes since last collection, insert events, return new snapshots."""
+    # Use Row factory to get dict-like access
+    db.row_factory = sqlite3.Row
+    rows = list(db.execute(
+        "SELECT parent, source, facts FROM edges ORDER BY parent, identity"))
+
+    events = _compare_scopes(prev_snaps, rows, at)
+
+    counter = 0
+    for ev in events:
+        counter += 1
+        db.execute(
+            """INSERT INTO events(scope, identity, kind, observed_at, details, source_time, source_label)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (ev["scope"], ev["identity"], ev["kind"], ev["observed_at"],
+             ev["details"], ev["source_time"], ev["source_label"]))
+
+    # Build new snapshots keyed by scope
+    new_snaps = {}
+    for r in rows:
+        s = r["parent"]
+        new_snaps.setdefault(s, []).append(r)
+    for s, sr in new_snaps.items():
+        new_snaps[s] = _snap_from_rows(sr)
+
+    # Restore default row factory
+    db.row_factory = None
+
+    return events, new_snaps
+
+
+def query_events(db, time_window="24h", scope=None):
+    """Return events within *time_window* hours, optionally scoped."""
+    cutoff = f"(datetime('now') - INTERVAL '{time_window}' HOUR)"
+    sql = "SELECT id, scope, identity, kind, observed_at, details, source_time, source_label FROM events WHERE observed_at > ?"
+    params = [cutoff]
+    if scope:
+        sql += " AND scope = ?"
+        params.append(scope)
+    sql += " ORDER BY observed_at ASC"
+    return db.execute(sql, params).fetchall()
+
+
+def count_events_since(db, time_window="24h", scope=None):
+    """Count events within *time_window*, optionally scoped."""
+    cutoff = f"(datetime('now') - INTERVAL '{time_window}' HOUR)"
+    sql = "SELECT COUNT(*) FROM events WHERE observed_at > ?"
+    params = [cutoff]
+    if scope:
+        sql += " AND scope = ?"
+        params.append(scope)
+    row = db.execute(sql, params).fetchone()
+    return row[0] if row else 0
+
+
 def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=None):
     now = at or datetime.now(timezone.utc)
     stamp = now.isoformat(timespec="seconds")
@@ -177,20 +305,43 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
     for ip in dict.fromkeys([router, via]):
         if ip:
             machines["gateway:" + ip] = machine("gateway:" + ip, ip, "Router",
-                "Router for the configured lease source." if ip == router else "Default gateway in the collector’s route table.",
+                "Router for the configured lease source." if ip == router else "Default gateway in the collector's route table.",
                 [["IPv4 address", ip]], "router")
     edges = []
     if via:
         edges.append(dict(parent="gateway:" + via, target="collector", source="Route",
                           interface=interface, status="Recorded", name=host["name"]))
     db.execute("UPDATE edges SET current=0")
-    arp = read("ARP", proc / "net/arp")
-    if arp is not None:
-        record(db, "ARP", "collector", observations("ARP", arp, now.timestamp()), stamp)
+
+    # Read ARP — observe into list first, then insert
+    arp_data = read("ARP", proc / "net/arp")
+    if arp_data is not None:
+        db.execute("INSERT OR IGNORE INTO sources VALUES (?)", ("collector",))
+        db.execute("UPDATE edges SET current=0 WHERE scope=?", ("collector",))
+        arp_obs = list(observations("ARP", arp_data, now.timestamp()))
+        for obs in arp_obs:
+            obs["parent"] = "collector"
+            _insert_edge(db, "collector", obs, stamp, False, kind="ARP")
+
+    # Read DHCP leases
+    dhcp_rows_list = []
     if lease_file:
         content = read("DHCP", lease_file)
         if content is not None:
-            record(db, "DHCP", router_id, observations("DHCP", content, now.timestamp()), stamp)
+            base_baseline_raw = not db.execute(
+                "SELECT 1 FROM sources WHERE scope=?", (router_id,)).fetchone()
+            # Register scope AFTER baseline check (matches original order)
+            db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (router_id,))
+            for obs in observations("DHCP", content, now.timestamp()):
+                obs["parent"] = router_id
+                dhcp_rows_list.append(obs)
+            if dhcp_rows_list:
+                for obs in dhcp_rows_list:
+                    _insert_edge(db, router_id, obs, stamp, bool(base_baseline_raw))
+            else:
+                # Empty successful read — register scope, source already set by read()
+                db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (router_id,))
+                db.execute("UPDATE edges SET current=0 WHERE scope=?", (router_id,))
             try:
                 modified = datetime.fromtimestamp(lease_file.stat().st_mtime, timezone.utc)
                 sources["DHCP"] = "File updated " + modified.isoformat(timespec="seconds")
@@ -198,8 +349,22 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
                 pass
     else:
         sources["DHCP"] = "No lease file"
-    rows = db.execute("""SELECT parent,source,facts,first_seen,last_seen,baseline,current
-                         FROM edges ORDER BY current DESC,last_seen DESC,source DESC,identity""").fetchall()
+
+    # Record changes and emit events
+    events = []
+    try:
+        new_snaps = record_changes(db, stamp, _get_prev_snapshots())
+        if isinstance(new_snaps, tuple):
+            _ev_tmp, new_snaps = new_snaps
+            events = _ev_tmp
+            _set_prev_snapshots(new_snaps)
+    except Exception:
+        pass
+
+    rows = db.execute(
+        """SELECT parent,source,facts,first_seen,last_seen,baseline,current
+           FROM edges ORDER BY current DESC,last_seen DESC,source DESC,identity""").fetchall()
+
     if (lease_file and router_id == "dhcp-scope") or any(r[0] == "dhcp-scope" for r in rows):
         machines["dhcp-scope"] = machine("dhcp-scope", "DHCP leases", "DHCP inventory",
             "Lease source with no configured router address.", [], "router")
@@ -243,10 +408,12 @@ def _collect(db, leases=None, router=None, hermes=None, proc=Path("/proc"), at=N
     agent = hermes_state(hermes, proc, now) if hermes else {"status": "Unavailable", "active": None}
     if agent.get("active") is not None and isinstance(host.get("nodes"), list):
         host["nodes"].append(["Hermes gateway", f'{agent["active"]} active agents reported by the local gateway.'])
+    # Count events for this period
+    event_count = count_events_since(db)
     # Fresh start detection: only the collector has been seen so far
     snapshot = dict(observed_at=stamp, sources=sources, machines=list(machines.values()),
                     connections=edges, hermes=agent, _fresh_start=len(non_collector_machines) == 0,
-                    _imported_devices=netalertx_rows)
+                    _imported_devices=netalertx_rows, _events=event_count)
     db.execute("CREATE TABLE IF NOT EXISTS latest(id INTEGER PRIMARY KEY, payload TEXT)")
     db.execute("INSERT OR REPLACE INTO latest VALUES(1,?)", (json.dumps(snapshot),))
     return snapshot
